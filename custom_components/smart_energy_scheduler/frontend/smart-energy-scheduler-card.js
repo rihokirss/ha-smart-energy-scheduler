@@ -371,7 +371,23 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
       this.shadowRoot.innerHTML = `<ha-card><div class="error">Ühtegi juhitavat seadet ei ole seadistatud.</div></ha-card>`;
       return;
     }
-    const [deviceId, device] = selected;
+    const [, device] = selected;
+    const now = Date.now();
+    const today = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: this._hass?.config?.time_zone,
+    }).format(now);
+    const limitsByDay = new Map();
+    for (const slot of device.plan?.hours || []) {
+      const price = slot.effective_eur_mwh;
+      if (!slot.active || !Number.isFinite(price)) continue;
+      const day = slot.start.slice(0, 10);
+      limitsByDay.set(day, Math.max(limitsByDay.get(day) ?? -Infinity, price));
+    }
+    const planLimit = limitsByDay.get(today);
+    const formatPrice = new Intl.NumberFormat("et-EE", { maximumFractionDigits: 2 });
+    const displayPrice = (value) => Number.isFinite(value) ? formatPrice.format(value) : "–";
+    const priceUnit = "€/MWh";
+    const marketPrice = this.data.current_market_eur_mwh;
     const count = Math.max(1, Math.min(48, Number(this.config.hours) || 48));
     const hours = (this.data.hours || []).slice(0, count);
     const values = hours.flatMap((hour) => {
@@ -380,6 +396,15 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
         .filter(Number.isFinite);
       return [hour.import_eur_mwh, ...slotValues];
     });
+    const rangesByDay = new Map();
+    hours.forEach((hour, index) => {
+      const day = hour.start.slice(0, 10);
+      if (!rangesByDay.has(day)) rangesByDay.set(day, { first: index, last: index });
+      else rangesByDay.get(day).last = index;
+    });
+    for (const day of rangesByDay.keys()) {
+      if (limitsByDay.has(day)) values.push(limitsByDay.get(day));
+    }
     const minimum = Math.min(0, ...values);
     const maximum = Math.max(1, ...values);
     const width = Math.max(440, hours.length * 17);
@@ -390,7 +415,21 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
     const step = plotWidth / Math.max(1, hours.length);
     const y = (value) => top + (maximum - value) / (maximum - minimum || 1) * plotHeight;
     const baseline = y(0);
-    const now = Date.now();
+    const limitLines = [...rangesByDay].map(([day, range]) => {
+      if (!limitsByDay.has(day)) return "";
+      const limit = limitsByDay.get(day);
+      const x1 = left + range.first * step;
+      const x2 = left + (range.last + 1) * step;
+      const lineY = y(limit);
+      const label = displayPrice(limit);
+      const [year, month, date] = day.split("-");
+      const dayLabel = `${date}.${month}.${year}`;
+      const tooltip = `${dayLabel} · Tööplaani kõrgeim efektiivhind ${label} ${priceUnit}`;
+      const priceLabel = x2 - x1 >= 54
+        ? `<text class="plan-limit-label" x="${x2 - 5}" y="${lineY - 5}" text-anchor="end">${label}</text>`
+        : "";
+      return `<g><title>${tooltip}</title><line class="plan-limit-line" data-day="${day}" x1="${x1}" x2="${x2}" y1="${lineY}" y2="${lineY}" stroke="var(--error-color,#e53935)" stroke-width="2" stroke-dasharray="2 4" stroke-linecap="round"/>${priceLabel}</g>`;
+    }).join("");
     const bars = hours.map((hour, index) => {
       const start = new Date(hour.start).getTime();
       const end = new Date(hour.end || start + 3600000).getTime();
@@ -465,14 +504,17 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
       return `<text class="hour-label ${labelOnBar ? "on-bar" : "off-bar"}" x="${x}" y="${labelY}" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 ${x} ${labelY})">${hourLabel}</text>`;
     }).join("");
     const stateText = device.state.observed_active === true ? "praegu sees" : device.state.observed_active === false ? "praegu väljas" : "tegelik olek teadmata";
-    const solarText = this.data.solar_source === "fallback" ? "PV varuplaan" : this.data.solar_source === "forecast" ? "PV prognoos" : this.data.solar_source === "winter" ? "PV talvel arvestamata" : "ilma PV-ta";
     this.shadowRoot.innerHTML = `<style>
-      :host{display:block}ha-card{padding:var(--ha-space-4,16px);overflow:hidden}.head{display:flex;justify-content:space-between;align-items:flex-start;gap:var(--ha-space-3,12px)}.card-title{color:var(--ha-card-header-color,var(--primary-text-color));font-family:var(--ha-card-header-font-family,inherit);font-size:var(--ha-card-header-font-size,var(--ha-font-size-2xl,24px));font-weight:var(--ha-font-weight-normal,400);letter-spacing:-.012em;line-height:var(--ha-line-height-expanded,1.5);margin:0 0 var(--ha-space-1,4px)}.sub{color:var(--secondary-text-color);font-size:var(--ha-font-size-m,14px)}.chart-wrap{position:relative;margin:var(--ha-space-3,12px) 0 0 -8px;width:calc(100% + 8px)}.scroll{overflow-x:auto;padding-bottom:var(--ha-space-1,4px)}svg{display:block;height:auto;max-width:none}svg text{font-family:var(--ha-font-family-body,inherit);font-size:var(--ha-font-size-s,12px);fill:var(--secondary-text-color)}svg .hour-label{font-size:12px;font-weight:var(--ha-font-weight-medium,500);fill:#fff}svg .hour-label.off-bar{fill:#000}.current-marker{fill:var(--error-color,#e53935)}.y-axis{position:absolute;z-index:2;left:0;top:0;width:28px;height:${chartHeight}px;pointer-events:none;background:var(--ha-card-background,var(--card-background-color,#fff))}.y-axis span{position:absolute;right:2px;transform:translateY(-50%);font-size:11px;font-weight:var(--ha-font-weight-medium,500);color:var(--secondary-text-color)}.legend{display:flex;gap:var(--ha-space-4,16px);flex-wrap:wrap;font-size:var(--ha-font-size-m,14px);margin-top:var(--ha-space-3,12px);color:var(--secondary-text-color)}.key{display:inline-flex;gap:var(--ha-space-1,4px);align-items:center}.swatch{width:12px;height:12px;border-radius:var(--ha-border-radius-sm,4px)}.line{width:20px;border-top:3px solid #2196f3}.badge{font-size:var(--ha-font-size-s,12px);padding:var(--ha-space-1,4px) var(--ha-space-2,8px);border-radius:var(--ha-border-radius-pill,999px);background:var(--warning-color,#f5a623);color:#111}.badge.live{background:var(--success-color,#43a047);color:white}.badges{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:var(--ha-space-1,4px)}.badge.winter{background:var(--info-color,#039be5);color:#fff}.error{padding:var(--ha-space-4,16px);color:var(--error-color,#db4437)}
+      :host{display:block}ha-card{padding:var(--ha-space-4,16px);overflow:hidden}.head{display:grid;grid-template-columns:minmax(0,1fr) max-content;align-items:start;gap:var(--ha-space-3,12px)}.card-title{color:var(--ha-card-header-color,var(--primary-text-color));font-family:var(--ha-card-header-font-family,inherit);font-size:var(--ha-card-header-font-size,var(--ha-font-size-2xl,24px));font-weight:var(--ha-font-weight-normal,400);letter-spacing:-.012em;line-height:1.25;margin:0 0 4px}.sub{color:var(--secondary-text-color);font-size:var(--ha-font-size-m,14px)}.prices{display:flex;flex-wrap:wrap;column-gap:12px;row-gap:2px;margin-top:4px;font-size:13px;line-height:1.4;font-variant-numeric:tabular-nums}.prices b{color:var(--primary-text-color);white-space:nowrap}.prices .limit{color:var(--error-color,#e53935);text-decoration:underline dotted;text-underline-offset:3px}.chart-wrap{position:relative;margin:var(--ha-space-3,12px) 0 0 -8px;width:calc(100% + 8px)}.scroll{overflow-x:auto;padding-bottom:var(--ha-space-1,4px)}svg{display:block;height:auto;max-width:none}svg text{font-family:var(--ha-font-family-body,inherit);font-size:var(--ha-font-size-s,12px);fill:var(--secondary-text-color)}svg .plan-limit-label{fill:var(--error-color,#e53935);font-weight:600;paint-order:stroke;stroke:var(--ha-card-background,var(--card-background-color,#fff));stroke-width:3px;stroke-linejoin:round}svg .hour-label{font-size:12px;font-weight:var(--ha-font-weight-medium,500);fill:#fff}svg .hour-label.off-bar{fill:#000}.current-marker{fill:var(--error-color,#e53935)}.y-axis{position:absolute;z-index:2;left:0;top:0;width:28px;height:${chartHeight}px;pointer-events:none;background:var(--ha-card-background,var(--card-background-color,#fff))}.y-axis span{position:absolute;right:2px;transform:translateY(-50%);font-size:11px;font-weight:var(--ha-font-weight-medium,500);color:var(--secondary-text-color)}.legend{display:flex;gap:4px 10px;flex-wrap:wrap;font-size:12px;margin-top:8px;color:var(--secondary-text-color)}.key{display:inline-flex;gap:var(--ha-space-1,4px);align-items:center}.swatch{width:8px;height:8px;border-radius:var(--ha-border-radius-sm,4px)}.line{width:14px;border-top:2px solid #2196f3}.badge{font-size:var(--ha-font-size-s,12px);padding:var(--ha-space-1,4px) var(--ha-space-2,8px);border-radius:var(--ha-border-radius-pill,999px);background:var(--warning-color,#f5a623);color:#111}.badge.live{background:var(--success-color,#43a047);color:white}.badges{display:flex;flex-direction:column;align-items:flex-end;gap:var(--ha-space-1,4px)}.badge.winter{background:var(--info-color,#039be5);color:#fff}.error{padding:var(--ha-space-4,16px);color:var(--error-color,#db4437)}
     </style><ha-card>
-      <div class="head"><div><h1 class="card-title">${this._escape(this.config.title)}</h1><div class="sub">${this._escape(device.name)} · ${stateText} · ${solarText} · ${this._escape(device.state.reason)}</div></div><div class="badges">${this._winterBadge()}<span class="badge ${this.data.shadow_mode ? "" : "live"}">${this.data.shadow_mode ? "VARIREŽIIM" : "AKTIIVNE"}</span></div></div>
+      <div class="head"><div><h1 class="card-title">${this._escape(this.config.title)}</h1><div class="sub" title="${this._escape(device.state.reason)}">${this._escape(device.name)} · ${stateText}</div></div><div class="badges">${this._winterBadge()}<span class="badge ${this.data.shadow_mode ? "" : "live"}">${this.data.shadow_mode ? "VARIREŽIIM" : "AKTIIVNE"}</span></div></div>
+      <div class="prices sub" aria-label="Hinnad eurodes megavatt-tunni kohta">
+        <span title="Praeguse hinnaintervalli börsihind võrgutasude ja maksudeta">Börs <b class="market-value">${displayPrice(marketPrice)}</b> ${priceUnit}</span>
+        <span title="Tänases kehtivas plaanis aktiivse ajavahemiku kõrgeim efektiivhind">Täna max <b class="limit">${displayPrice(planLimit)}</b> ${priceUnit}</span>
+      </div>
       ${this.data.error ? `<div class="error">${this._escape(this.data.error)}</div>` : ""}
-      <div class="chart-wrap"><div class="y-axis" aria-label="Hinnaskaala eurot megavatt-tunni kohta">${yAxisLabels}</div><div class="scroll"><svg style="width:${width}px" viewBox="0 0 ${width} ${chartHeight}" role="img" aria-label="Elektrihinna ja seadme tööplaani graafik">${grid}<line x1="${left}" y1="${baseline}" x2="${width - right}" y2="${baseline}" stroke="var(--primary-text-color)"/>${bars}<polyline points="${points}" fill="none" stroke="#2196f3" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>${labels}</svg></div></div>
-      <div class="legend"><span class="key"><i class="swatch" style="background:#157347"></i>tegelikult ON</span><span class="key"><i class="swatch" style="background:#9e9e9e"></i>möödunud OFF</span><span class="key"><i class="swatch" style="background:#25a244"></i>planeeritud ON</span><span class="key"><i class="swatch" style="background:#f59e0b"></i>planeeritud OFF</span><span class="key"><i class="line"></i>efektiivhind koos PV-ga</span></div>
+      <div class="chart-wrap"><div class="y-axis" aria-label="Hinnaskaala eurot megavatt-tunni kohta">${yAxisLabels}</div><div class="scroll"><svg style="width:${width}px" viewBox="0 0 ${width} ${chartHeight}" role="img" aria-label="Elektrihinna ja seadme tööplaani graafik">${grid}<line x1="${left}" y1="${baseline}" x2="${width - right}" y2="${baseline}" stroke="var(--primary-text-color)"/>${bars}<polyline points="${points}" fill="none" stroke="#2196f3" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>${limitLines}${labels}</svg></div></div>
+      <div class="legend"><span class="key"><i class="swatch" style="background:#157347"></i>Töötas</span><span class="key" title="möödunud OFF"><i class="swatch" style="background:#9e9e9e"></i>Seisis</span><span class="key"><i class="swatch" style="background:#25a244"></i>Plaan sees</span><span class="key"><i class="swatch" style="background:#f59e0b"></i>Plaan väljas</span><span class="key" title="Efektiivhind koos päikeseenergia mõjuga"><i class="line"></i>Efektiivhind</span></div>
     </ha-card>`;
     const currentHourKey = Math.floor(now / 3600000);
     requestAnimationFrame(() => {

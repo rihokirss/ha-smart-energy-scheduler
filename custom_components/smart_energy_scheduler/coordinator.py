@@ -1007,9 +1007,20 @@ class SmartEnergyCoordinator(DataUpdateCoordinator[SchedulerData]):
         if data is None:
             return {"entry_id": self.entry.entry_id, "ready": False}
         winter_season = self._solar_winter_season()
+        now = dt_util.now().astimezone(self.timezone)
+        stamp = now.timestamp()
+        current_market_price = next(
+            (
+                round(price.market_eur_mwh, 4)
+                for price in self._price_cache.values()
+                if price.start.timestamp() <= stamp < price.end.timestamp()
+            ),
+            None,
+        )
         return {
             "entry_id": self.entry.entry_id,
             "generated_at": data.generated_at.isoformat(),
+            "current_market_eur_mwh": current_market_price,
             "shadow_mode": self.entry.data[CONF_SHADOW_MODE],
             "error": data.error,
             "warnings": data.warnings,
@@ -1019,7 +1030,7 @@ class SmartEnergyCoordinator(DataUpdateCoordinator[SchedulerData]):
                     "start": list(winter_season[0]),
                     "end": list(winter_season[1]),
                     "active": day_in_season(
-                        dt_util.now().astimezone(self.timezone).date(), *winter_season
+                        now.date(), *winter_season
                     ),
                 }
                 if winter_season is not None
