@@ -288,6 +288,141 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
     super.setConfig({ title: "Hind ja tööplaan", hours: 48, ...config });
   }
 
+  set hass(hass) {
+    super.hass = hass;
+    const value = this.shadowRoot?.querySelector(".meter-value .reading");
+    const permission = this.shadowRoot?.querySelector(".relay-permission");
+    if (value && permission) {
+      const reading = this._displayPower();
+      const label = this._relayPermission(this._selectedDevice()?.[1]);
+      if (value.textContent !== reading) value.textContent = reading;
+      if (permission.textContent !== label) permission.textContent = label;
+    }
+  }
+
+  _relayPermission(device) {
+    const state = this._hass?.states?.[device?.target_entity]?.state;
+    if (state !== "on" && state !== "off") return "Tööluba teadmata";
+    const allowed = device.inverted ? state === "off" : state === "on";
+    return allowed ? "Tööluba sees" : "Tööluba väljas";
+  }
+
+  _displayPower() {
+    const device = this._selectedDevice()?.[1];
+    const sensor = this._hass?.states?.[this._meterId(device)];
+    if (!sensor?.state?.trim()) return "–";
+    const value = this._watts(sensor.state, device);
+    if (!Number.isFinite(value)) return "–";
+    const format = new Intl.NumberFormat(this._hass.locale?.language, {
+      maximumFractionDigits: Math.abs(value) >= 1000 ? 2 : 0,
+    });
+    return Math.abs(value) >= 1000 ? `${format.format(value / 1000)} kW` : `${format.format(value)} W`;
+  }
+
+  _meterId(device) {
+    return this.config.display_power_entity || device?.power_sensor;
+  }
+
+  _watts(state, device) {
+    if (state == null || !String(state).trim()) return NaN;
+    const id = this._meterId(device);
+    const unit = this._hass.states[id]?.attributes?.unit_of_measurement;
+    const factor = id === device.power_sensor ? Number(device.power_multiplier ?? 1)
+      : unit === "kW" ? 1000 : unit === "W" || !unit ? 1 : NaN;
+    return Number(state) * factor;
+  }
+
+  // Recorder states hold until the next event. Integrate by duration, not sample count.
+  _powerHistory(hours, device, now) {
+    const events = this._history?.[this._meterId(device)];
+    if (!events?.length) return [];
+    let index = 0, watts = NaN;
+    const stamp = e => Number(e.lu ?? e.lc) * 1000 || Date.parse(e.last_updated || e.last_changed);
+    return hours.map(hour => {
+      const start = Date.parse(hour.start);
+      const end = Math.min(now, start + 3600000);
+      const samples = [];
+      let wh = 0, covered = 0;
+      for (let from = start; from < end; from += 900000) {
+        const to = Math.min(end, from + 900000);
+        let cursor = from, segmentStart = from, sum = 0;
+        const finishSegment = () => {
+          const duration = cursor - segmentStart;
+          if (duration > 0) {
+            samples.push({
+              start: (segmentStart - start) / 3600000,
+              end: (cursor - start) / 3600000,
+              value: sum / duration,
+            });
+            wh += sum / 3600000;
+            covered += duration;
+          }
+          sum = 0;
+        };
+        const accumulate = until => {
+          if (Number.isFinite(watts)) {
+            sum += watts * (until - cursor);
+          } else {
+            finishSegment();
+            segmentStart = until;
+          }
+          cursor = until;
+        };
+        while (index < events.length) {
+          const event = events[index];
+          const next = stamp(event);
+          if (next >= to) break;
+          index++;
+          if (!Number.isFinite(next)) continue;
+          if (next > cursor) accumulate(next);
+          watts = this._watts(event.s ?? event.state, device);
+        }
+        accumulate(to);
+        finishSegment();
+      }
+      return { samples, wh, covered, partial: covered < end - start, current: end < start + 3600000 };
+    });
+  }
+
+  _powerChart(hours, device, now, left, step, top, height) {
+    const series = this._powerHistory(hours, device, now);
+    const values = series.flatMap(h => h.samples.map(s => s.value));
+    if (!values.length) return null;
+    const max = Math.max(0, ...values) || 1000, min = Math.min(0, ...values);
+    const y = w => top + height * (max - w) / (max - min);
+    const format = new Intl.NumberFormat("et-EE", { maximumFractionDigits: 3 });
+    const details = [];
+    let line = "", lastX = -1, lastY;
+    series.forEach((h, i) => {
+      h.samples.forEach(({start, end, value}) => {
+        const from = left + (i + start) * step;
+        lastY = y(value);
+        line += Math.abs(from - lastX) < 1e-8 ? `V${lastY}` : `M${from} ${lastY}`;
+        lastX = left + (i + end) * step;
+        line += `H${lastX}`;
+      });
+      if (!h.covered) return;
+      const label = new Date(hours[i].start).toLocaleString("et-EE", {
+        timeZone: this._hass.config?.time_zone, day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit",
+      });
+      const detail = `${label} · ${format.format(h.wh / 1000)} kWh${h.partial ? " (osalised andmed)" : h.current ? " (seni)" : ""}`;
+      details[i] = this._escape(detail);
+    });
+    const ticks = [0, .5, 1].map(ratio => {
+      const kw = (max - ratio * (max - min)) / 1000;
+      return `<span style="top:${top + ratio * height}px">${format.format(Number(kw.toPrecision(2)))}</span>`;
+    }).join("");
+    return {
+      details,
+      axis: `<div class="power-axis"><span style="top:10px">kW</span>${ticks}</div>`,
+      svg: `<g class="power-trace" fill="none" stroke-linejoin="round" pointer-events="none">
+        <path d="${line}" stroke="var(--ha-card-background,var(--card-background-color,#fff))" stroke-width="4" opacity=".8"/>
+        <path d="${line}" stroke="currentColor" stroke-width="2"/>
+        <circle cx="${lastX}" cy="${lastY}" r="3" fill="currentColor" stroke="var(--ha-card-background,#fff)"/>
+      </g>`,
+    };
+  }
+
   _selectedDevice() {
     const entries = Object.entries(this.data?.devices || {});
     return entries.find(([id, device]) =>
@@ -304,14 +439,15 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
       this._history = {};
       return;
     }
-    const targetEntity = selected[1].power_sensor || selected[1].feedback_entity || selected[1].target_entity;
+    const targetEntity = selected[1].feedback_entity || selected[1].target_entity;
     this._historyEntity = targetEntity;
     try {
       this._history = await this._hass.callWS({
         type: "history/history_during_period",
         start_time: new Date(firstHour).toISOString(),
         end_time: new Date().toISOString(),
-        entity_ids: [targetEntity],
+        entity_ids: [...new Set([targetEntity, this._meterId(selected[1])].filter(Boolean))],
+        significant_changes_only: false,
         minimal_response: true,
         no_attributes: true,
       });
@@ -328,6 +464,7 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
     let state = null;
     let cursor = start;
     let activeMs = 0;
+    let known = false;
     const segments = [];
     for (const event of events) {
       const stamp = Number(event.lu ?? event.lc) * 1000 || Date.parse(event.last_changed || "");
@@ -338,29 +475,27 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
         continue;
       }
       if (stamp >= end) break;
-      if (this._historyStateActive(state, device)) {
+      const active = this._historyStateActive(state, device);
+      if (active !== null && stamp > cursor) known = true;
+      if (active) {
         activeMs += stamp - cursor;
         segments.push([cursor, stamp]);
       }
       cursor = stamp;
       state = eventState;
     }
-    if (this._historyStateActive(state, device)) {
+    const active = this._historyStateActive(state, device);
+    if (active !== null && end > cursor) known = true;
+    if (active) {
       activeMs += Math.max(0, end - cursor);
       segments.push([cursor, end]);
     }
-    return state === null ? null : { active: activeMs > 0, minutes: activeMs / 60000, segments };
+    return !known ? null : { active: activeMs > 0, minutes: activeMs / 60000, segments };
   }
 
   _historyStateActive(state, device) {
-    if (device.power_sensor && this._historyEntity === device.power_sensor) {
-      return Number(state) * Number(device.power_multiplier || 1) > 10;
-    }
-    if (device.feedback_entity && this._historyEntity === device.feedback_entity) {
-      return ["on", "open", "opening", "heat", "heating", "active"].includes(state);
-    }
-    if (state !== "on" && state !== "off") return false;
-    return device.inverted ? state === "off" : state === "on";
+    if (state !== "on" && state !== "off") return null;
+    return !device.feedback_entity && device.inverted ? state === "off" : state === "on";
   }
 
   _render() {
@@ -413,6 +548,7 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
     const plotWidth = width - left - right;
     const plotHeight = chartHeight - top - bottom;
     const step = plotWidth / Math.max(1, hours.length);
+    const power = this._powerChart(hours, device, now, left, step, top, plotHeight);
     const y = (value) => top + (maximum - value) / (maximum - minimum || 1) * plotHeight;
     const baseline = y(0);
     const limitLines = [...rangesByDay].map(([day, range]) => {
@@ -430,6 +566,7 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
         : "";
       return `<g><title>${tooltip}</title><line class="plan-limit-line" data-day="${day}" x1="${x1}" x2="${x2}" y1="${lineY}" y2="${lineY}" stroke="var(--error-color,#e53935)" stroke-width="2" stroke-dasharray="2 4" stroke-linecap="round"/>${priceLabel}</g>`;
     }).join("");
+    const powerTargets = [];
     const bars = hours.map((hour, index) => {
       const start = new Date(hour.start).getTime();
       const end = new Date(hour.end || start + 3600000).getTime();
@@ -444,9 +581,13 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
       const current = start <= now && now < end;
       const plannedRanges = this._plannedRanges(device, hour);
       const status = historical
-        ? (actual?.active ? `Tegelikult ON (${actual.minutes.toFixed(0)} min)` : "Tegelikult OFF")
+        ? (!actual ? "Olek teadmata" : actual.active ? `Tegelikult ON (${actual.minutes.toFixed(0)} min)` : "Tegelikult OFF")
         : (plannedRanges ? `Planeeritud ON ${plannedRanges}` : "Planeeritud OFF");
       const tooltip = `${new Date(hour.start).toLocaleString()}\n${status}\nOstuhind ${hour.import_eur_mwh.toFixed(1)} €/MWh\nEfektiivhind ${this._effectiveForHour(device, hour).toFixed(1)} €/MWh\nPV ${(hour.pv_wh / 1000).toFixed(2)} kWh`;
+      const detail = power?.details[index];
+      if (detail) {
+        powerTargets.push(`<rect class="power-hour" x="${left + index * step}" y="${top}" width="${step}" height="${plotHeight}" data-detail="${detail}"><title>${this._escape(tooltip)}\n${detail}</title></rect>`);
+      }
       const segmentRect = (segmentStart, segmentEnd, fill) => {
         const clippedStart = Math.max(start, segmentStart);
         const clippedEnd = Math.min(end, segmentEnd);
@@ -467,7 +608,7 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
       const marker = current
         ? `<path class="current-marker" d="M ${markerX - 6} ${top + 2} H ${markerX + 6} L ${markerX} ${top + 12} Z"><title>Praegune tund</title></path>`
         : "";
-      return `<g><title>${this._escape(tooltip)}</title><rect x="${x}" y="${rectY}" width="${barWidth}" height="${rectHeight}" rx="2" fill="${start < now ? "#9e9e9e" : "#f59e0b"}"/>${actualSegments}${plannedSegments}</g>${marker}`;
+      return `<g><title>${this._escape(tooltip)}</title><rect x="${x}" y="${rectY}" width="${barWidth}" height="${rectHeight}" rx="2" fill="${start < now ? (actual ? "#9e9e9e" : "var(--divider-color,#ddd)") : "#f59e0b"}"/>${actualSegments}${plannedSegments}</g>${marker}`;
     }).join("");
     const points = hours.flatMap((hour, index) => {
       const hourStart = new Date(hour.start).getTime();
@@ -504,18 +645,59 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
       return `<text class="hour-label ${labelOnBar ? "on-bar" : "off-bar"}" x="${x}" y="${labelY}" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 ${x} ${labelY})">${hourLabel}</text>`;
     }).join("");
     const stateText = device.state.observed_active === true ? "praegu sees" : device.state.observed_active === false ? "praegu väljas" : "tegelik olek teadmata";
+    const status = this._meterId(device)
+      ? `${this.config.display_power_entity ? "" : this._escape(device.name) + " · "}<span class="relay-permission">${this._relayPermission(device)}</span> · <span class="meter-value" role="button" tabindex="0" title="Ava võimsuse ajalugu"><ha-icon style="--mdc-icon-size:15px;color:var(--power-color)" icon="mdi:flash"></ha-icon><span class="reading">${this._escape(this._displayPower())}</span></span>`
+      : `${this._escape(device.name)} · ${stateText}`;
     this.shadowRoot.innerHTML = `<style>
       :host{display:block}ha-card{padding:var(--ha-space-4,16px);overflow:hidden}.head{display:grid;grid-template-columns:minmax(0,1fr) max-content;align-items:start;gap:var(--ha-space-3,12px)}.card-title{color:var(--ha-card-header-color,var(--primary-text-color));font-family:var(--ha-card-header-font-family,inherit);font-size:var(--ha-card-header-font-size,var(--ha-font-size-2xl,24px));font-weight:var(--ha-font-weight-normal,400);letter-spacing:-.012em;line-height:1.25;margin:0 0 4px}.sub{color:var(--secondary-text-color);font-size:var(--ha-font-size-m,14px)}.prices{display:flex;flex-wrap:wrap;column-gap:12px;row-gap:2px;margin-top:4px;font-size:13px;line-height:1.4;font-variant-numeric:tabular-nums}.prices b{color:var(--primary-text-color);white-space:nowrap}.prices .limit{color:var(--error-color,#e53935);text-decoration:underline dotted;text-underline-offset:3px}.chart-wrap{position:relative;margin:var(--ha-space-3,12px) 0 0 -8px;width:calc(100% + 8px)}.scroll{overflow-x:auto;padding-bottom:var(--ha-space-1,4px)}svg{display:block;height:auto;max-width:none}svg text{font-family:var(--ha-font-family-body,inherit);font-size:var(--ha-font-size-s,12px);fill:var(--secondary-text-color)}svg .plan-limit-label{fill:var(--error-color,#e53935);font-weight:600;paint-order:stroke;stroke:var(--ha-card-background,var(--card-background-color,#fff));stroke-width:3px;stroke-linejoin:round}svg .hour-label{font-size:12px;font-weight:var(--ha-font-weight-medium,500);fill:#fff}svg .hour-label.off-bar{fill:#000}.current-marker{fill:var(--error-color,#e53935)}.y-axis{position:absolute;z-index:2;left:0;top:0;width:28px;height:${chartHeight}px;pointer-events:none;background:var(--ha-card-background,var(--card-background-color,#fff))}.y-axis span{position:absolute;right:2px;transform:translateY(-50%);font-size:11px;font-weight:var(--ha-font-weight-medium,500);color:var(--secondary-text-color)}.legend{display:flex;gap:4px 10px;flex-wrap:wrap;font-size:12px;margin-top:8px;color:var(--secondary-text-color)}.key{display:inline-flex;gap:var(--ha-space-1,4px);align-items:center}.swatch{width:8px;height:8px;border-radius:var(--ha-border-radius-sm,4px)}.line{width:14px;border-top:2px solid #2196f3}.badge{font-size:var(--ha-font-size-s,12px);padding:var(--ha-space-1,4px) var(--ha-space-2,8px);border-radius:var(--ha-border-radius-pill,999px);background:var(--warning-color,#f5a623);color:#111}.badge.live{background:var(--success-color,#43a047);color:white}.badges{display:flex;flex-direction:column;align-items:flex-end;gap:var(--ha-space-1,4px)}.badge.winter{background:var(--info-color,#039be5);color:#fff}.error{padding:var(--ha-space-4,16px);color:var(--error-color,#db4437)}
+      :host{--power-color:var(--purple-color,#9575cd)}
+      .power-trace,.power-key{color:var(--power-color)}
+      .meter-value{cursor:pointer;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--primary-text-color)}
+      .chart-wrap{display:flex}
+      .scroll{flex:1;min-width:0}
+      .power-axis{position:relative;flex:0 0 30px;color:var(--power-color);font-size:11px}
+      .power-axis span{position:absolute;left:4px;transform:translateY(-50%)}
+      .power-hour{fill:transparent;cursor:pointer}
+      .power-hour:hover,.power-hour.selected{fill:currentColor;fill-opacity:.13}
+      .power-key .line{border-color:currentColor}
+      .power-detail{font-variant-numeric:tabular-nums;color:var(--primary-text-color)}
     </style><ha-card>
-      <div class="head"><div><h1 class="card-title">${this._escape(this.config.title)}</h1><div class="sub" title="${this._escape(device.state.reason)}">${this._escape(device.name)} · ${stateText}</div></div><div class="badges">${this._winterBadge()}<span class="badge ${this.data.shadow_mode ? "" : "live"}">${this.data.shadow_mode ? "VARIREŽIIM" : "AKTIIVNE"}</span></div></div>
+      <div class="head"><div><h1 class="card-title">${this._escape(this.config.title)}</h1><div class="sub" title="${this._escape(device.state.reason)}">${status}</div></div><div class="badges">${this._winterBadge()}<span class="badge ${this.data.shadow_mode ? "" : "live"}">${this.data.shadow_mode ? "VARIREŽIIM" : "AKTIIVNE"}</span></div></div>
       <div class="prices sub" aria-label="Hinnad eurodes megavatt-tunni kohta">
         <span title="Praeguse hinnaintervalli börsihind võrgutasude ja maksudeta">Börs <b class="market-value">${displayPrice(marketPrice)}</b> ${priceUnit}</span>
         <span title="Tänases kehtivas plaanis aktiivse ajavahemiku kõrgeim efektiivhind">Täna max <b class="limit">${displayPrice(planLimit)}</b> ${priceUnit}</span>
       </div>
       ${this.data.error ? `<div class="error">${this._escape(this.data.error)}</div>` : ""}
-      <div class="chart-wrap"><div class="y-axis" aria-label="Hinnaskaala eurot megavatt-tunni kohta">${yAxisLabels}</div><div class="scroll"><svg style="width:${width}px" viewBox="0 0 ${width} ${chartHeight}" role="img" aria-label="Elektrihinna ja seadme tööplaani graafik">${grid}<line x1="${left}" y1="${baseline}" x2="${width - right}" y2="${baseline}" stroke="var(--primary-text-color)"/>${bars}<polyline points="${points}" fill="none" stroke="#2196f3" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>${limitLines}${labels}</svg></div></div>
-      <div class="legend"><span class="key"><i class="swatch" style="background:#157347"></i>Töötas</span><span class="key" title="möödunud OFF"><i class="swatch" style="background:#9e9e9e"></i>Seisis</span><span class="key"><i class="swatch" style="background:#25a244"></i>Plaan sees</span><span class="key"><i class="swatch" style="background:#f59e0b"></i>Plaan väljas</span><span class="key" title="Efektiivhind koos päikeseenergia mõjuga"><i class="line"></i>Efektiivhind</span></div>
+      <div class="chart-wrap"><div class="y-axis" aria-label="Hind €/MWh${power ? ", võimsus kW" : ""}">${yAxisLabels}</div><div class="scroll"><svg style="width:${width}px" viewBox="0 0 ${width} ${chartHeight}" role="img" aria-label="Elektrihinna ja seadme tööplaani graafik">${grid}<line x1="${left}" y1="${baseline}" x2="${width - right}" y2="${baseline}" stroke="var(--primary-text-color)"/>${bars}<polyline points="${points}" fill="none" stroke="#2196f3" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>${limitLines}${power?.svg || ""}${labels}<g class="power-targets">${powerTargets.join("")}</g></svg></div>${power?.axis || ""}</div>
+      <div class="legend"><span class="key"><i class="swatch" style="background:#157347"></i>Töötas</span><span class="key" title="möödunud OFF"><i class="swatch" style="background:#9e9e9e"></i>Seisis</span><span class="key"><i class="swatch" style="background:#25a244"></i>Plaan sees</span><span class="key"><i class="swatch" style="background:#f59e0b"></i>Plaan väljas</span><span class="key" title="Efektiivhind koos päikeseenergia mõjuga"><i class="line"></i>Efektiivhind</span>${power ? `<span class="key power-key"><i class="line"></i>Võimsus (kW)</span><span class="power-detail"></span>` : ""}</div>
     </ha-card>`;
+    const meter = this.shadowRoot.querySelector(".meter-value");
+    if (meter) {
+      meter.addEventListener("keydown", event => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          meter.click();
+        }
+      });
+      meter.addEventListener("click", () => this.dispatchEvent(new CustomEvent("hass-more-info", {
+        bubbles: true, composed: true, detail: { entityId: this._meterId(device) },
+      })));
+    }
+    if (power) {
+      const trace = this.shadowRoot.querySelector(".power-targets");
+      const detail = this.shadowRoot.querySelector(".power-detail");
+      const show = event => {
+        trace.querySelector(".selected")?.classList.remove("selected");
+        const target = event.target.closest(".power-hour");
+        target?.classList.add("selected");
+        detail.textContent = target?.dataset.detail || "";
+      };
+      trace.addEventListener("click", show);
+      trace.addEventListener("pointerover", show);
+      trace.addEventListener("pointerleave", event => {
+        if (event.pointerType === "mouse") show(event);
+      });
+    }
     const currentHourKey = Math.floor(now / 3600000);
     requestAnimationFrame(() => {
       const scroll = this.shadowRoot.querySelector(".scroll");

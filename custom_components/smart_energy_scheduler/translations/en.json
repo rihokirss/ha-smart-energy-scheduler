@@ -115,7 +115,7 @@
             },
             "power": {
               "name": "Power and measurement",
-              "description": "Configure feedback and power measurement used to observe consumption.",
+              "description": "Feedback determines on/off state and runtime. Without feedback, the target state is used. The power sensor measures consumption only.",
               "data": {
                 "feedback_entity": "Active feedback entity",
                 "power_sensor": "Power sensor",
@@ -183,7 +183,7 @@
             },
             "power": {
               "name": "Power and measurement",
-              "description": "Configure feedback and power measurement used to observe consumption.",
+              "description": "Feedback determines on/off state and runtime. Without feedback, the target state is used. The power sensor measures consumption only.",
               "data": {
                 "feedback_entity": "Active feedback entity",
                 "power_sensor": "Power sensor",

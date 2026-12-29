@@ -278,8 +278,6 @@ class SmartEnergyCoordinator(DataUpdateCoordinator[SchedulerData]):
     def _observation_source(subentry: ConfigSubentry) -> str:
         """Return a stable key for the source used to count actual runtime."""
         data = subentry.data
-        if power_sensor := data.get(CONF_POWER_SENSOR):
-            return f"power:{power_sensor}:{float(data.get(CONF_POWER_MULTIPLIER, 1))}"
         if feedback := data.get(CONF_FEEDBACK_ENTITY):
             return f"feedback:{feedback}"
         return f"target:{data[CONF_TARGET_ENTITY]}:{bool(data[CONF_INVERTED])}"
@@ -811,26 +809,14 @@ class SmartEnergyCoordinator(DataUpdateCoordinator[SchedulerData]):
         return data
 
     def _observed_active(self, subentry: ConfigSubentry) -> bool | None:
-        """Resolve physical activity from power, feedback, or target state."""
+        """Count feedback time, or the target's logical on-time if no feedback is configured."""
         data = subentry.data
-        power_entity = data.get(CONF_POWER_SENSOR)
-        if power_entity and (state := self.hass.states.get(power_entity)) is not None:
-            try:
-                return float(state.state) * float(data.get(CONF_POWER_MULTIPLIER, 1)) > 10.0
-            except (TypeError, ValueError):
-                pass
         feedback = data.get(CONF_FEEDBACK_ENTITY)
-        if (
-            feedback
-            and (state := self.hass.states.get(feedback)) is not None
-            and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
-        ):
-            return state.state in ("on", "open", "opening", "heat", "heating", "active")
-        state = self.hass.states.get(data[CONF_TARGET_ENTITY])
-        if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+        state = self.hass.states.get(feedback or data[CONF_TARGET_ENTITY])
+        if state is None or state.state not in ("on", "off"):
             return None
-        output_on = state.state == "on"
-        return not output_on if data[CONF_INVERTED] else output_on
+        active = state.state == "on"
+        return not active if not feedback and data[CONF_INVERTED] else active
 
     async def async_account_actual(self, now: datetime | None = None) -> None:
         """Integrate observed run time, splitting correctly at local midnight."""

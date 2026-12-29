@@ -46,3 +46,26 @@ def test_unavailable_source_during_restart_does_not_restart_cycle() -> None:
     state = coordinator.states["pump"]
     assert state.cycle_active is True
     assert state.cycle_started_at == started
+
+
+@pytest.mark.parametrize(
+    ("feedback", "power", "expected"),
+    [("on", "0", True), ("off", "2500", False), ("unavailable", "2500", None)],
+)
+def test_feedback_controls_runtime_independently_of_power(feedback, power, expected):
+    coordinator = SmartEnergyCoordinator.__new__(SmartEnergyCoordinator)
+    coordinator.hass = SimpleNamespace(states={
+        "switch.permit": SimpleNamespace(state="on"),
+        "binary_sensor.running": SimpleNamespace(state=feedback),
+        "sensor.power": SimpleNamespace(state=power),
+    })
+    device = SimpleNamespace(data={
+        "target_entity": "switch.permit",
+        "feedback_entity": "binary_sensor.running",
+        "power_sensor": "sensor.power",
+        "inverted": True,
+    })
+    assert coordinator._observed_active(device) is expected
+    assert coordinator._observation_source(device) == "feedback:binary_sensor.running"
+    del device.data["feedback_entity"]
+    assert coordinator._observed_active(device) is False

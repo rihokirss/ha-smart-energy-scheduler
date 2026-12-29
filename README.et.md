@@ -275,8 +275,10 @@ temperatuuri kasutatakse ainult siis, kui näiv temperatuur puudub.
 - Andmete puudumisel saab valida, kas seade lülitatakse sisse, välja või jääb praegusesse
   olekusse.
 - Integratsiooni mahalaadimine ei muuda seadme füüsilist olekut.
-- Tegelikku tööaega loetakse esmalt võimsussensorist, siis tagasiside olemist ja lõpuks
-  sihtolemist.
+- Tööaja arvestus ja graafiku tööolek lähtuvad tagasiside olemist. Kui seda pole
+  valitud, kasutatakse sihtolemit, arvestades väljundi inverteerimist. Kui valitud
+  tagasiside pole saadaval, on tööolek teadmata. Tööloa relee näitab loa kestust,
+  mitte kompressori tööaega. Võimsusanduri näitu kasutatakse kuvamisel ja planeerimisel.
 
 Enne varirežiimi väljalülitamist:
 
@@ -336,6 +338,12 @@ hours: 48
 
 Graafik ühendab varasema tegeliku töö, tulevased 15/60-minutilised plaanilõigud, ostuhinna,
 seadme efektiivhinna ja PV-prognoosi.
+
+Kui seadmel on võimsusandur, näitab lilla joon hinnatulpadel 15 minuti keskmist
+võimsust (kW, parempoolne skaala). Puuduta soovitud tundi, et näha vastava tunni tarbimist (kWh).
+Hetkevõimsusele vajutades avaneb anduri ajalugu. Eraldi näidu jaoks lisa kaardi
+seadetesse näiteks `display_power_entity: sensor.boiler_power` (W või kW).
+See valik mõjutab ainult kuva. Graafik vajab Home Assistanti salvestatud ajalugu.
 
 ### Muudetav küttekõver
 

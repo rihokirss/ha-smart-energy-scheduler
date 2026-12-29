@@ -115,7 +115,7 @@
             },
             "power": {
               "name": "Võimsus ja mõõtmine",
-              "description": "Seadista tarbimise jälgimiseks tagasiside ja võimsuse mõõtmine.",
+              "description": "Tagasiside määrab tööoleku ja töötunnid. Kui tagasisidet pole valitud, kasutatakse sihtolemi olekut. Võimsusandur mõõdab ainult tarbimist.",
               "data": {
                 "feedback_entity": "Töötamise tagasiside olem",
                 "power_sensor": "Võimsussensor",
@@ -183,7 +183,7 @@
             },
             "power": {
               "name": "Võimsus ja mõõtmine",
-              "description": "Seadista tarbimise jälgimiseks tagasiside ja võimsuse mõõtmine.",
+              "description": "Tagasiside määrab tööoleku ja töötunnid. Kui tagasisidet pole valitud, kasutatakse sihtolemi olekut. Võimsusandur mõõdab ainult tarbimist.",
               "data": {
                 "feedback_entity": "Töötamise tagasiside olem",
                 "power_sensor": "Võimsussensor",

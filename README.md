@@ -269,8 +269,10 @@ used only when apparent temperature is unavailable.
 - The automatic-control switch can disable commands for an individual load.
 - Missing source data can be configured to force ON, force OFF, or keep the current state.
 - Unloading the integration does not change the physical target state.
-- Actual runtime is observed from the power sensor first, then the feedback entity, and
-  finally the target entity.
+- Runtime and activity history follow the feedback entity. If none is configured,
+  the target state is used with output inversion applied. Unavailable feedback means
+  unknown activity. A permit relay records permission time, not compressor runtime.
+  The power sensor supplies measurements for power display and planning.
 
 Before leaving shadow mode:
 
@@ -333,6 +335,12 @@ hours: 48
 
 The chart combines historical activity, future 15/60-minute plan segments, import price,
 effective device price, and forecast PV.
+
+With a device power sensor, the purple trace shows 15-minute average power (kW)
+over the price bars using the right axis. Tap an hour for hourly energy (kWh) or the live
+reading for sensor history. To display a separate meter, add e.g.
+`display_power_entity: sensor.boiler_power` (W or kW) to the card configuration.
+This only affects the display. The trace requires Home Assistant recorder history.
 
 ### Editable heating curve
 

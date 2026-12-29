@@ -181,3 +181,36 @@ def test_plan_cards_show_winter_badge_while_pv_is_ignored() -> None:
     assert "winter?.active" in source
     assert "TALVEREŽIIM" in source
     assert source.count('<div class="badges">${this._winterBadge()}') == 2
+
+
+def test_power_history_keeps_measured_parts_of_interrupted_quarter() -> None:
+    import subprocess
+
+    card = Path(__file__).parents[1] / "custom_components/smart_energy_scheduler/frontend/smart-energy-scheduler-card.js"
+    subprocess.run(
+        [
+            "node", "-e", """
+            const assert = require("node:assert/strict");
+            global.HTMLElement = class {};
+            global.window = {};
+            const cards = {};
+            global.customElements = {define: (name, card) => cards[name] = card};
+            require(process.argv[1]);
+            const card = new cards["smart-energy-price-plan-card"]();
+            card.config = {};
+            card._hass = {states: {}};
+            const t = Date.parse("2026-01-01T10:00:00Z");
+            card._history = {meter: [[0, "1200"], [5, "unavailable"], [10, "2400"]]
+                .map(([min, s]) => ({lu: t / 1000 + min * 60, s}))};
+            const [hour] = card._powerHistory([{start: new Date(t).toISOString()}],
+                {power_sensor: "meter"}, t + 900000);
+            assert.deepEqual(hour.samples, [
+                {start: 0, end: 5/60, value: 1200},
+                {start: 10/60, end: 15/60, value: 2400}
+            ]);
+            assert.equal(hour.wh, 300);
+            assert.equal(hour.partial, true);
+            """, str(card),
+        ],
+        check=True,
+    )
