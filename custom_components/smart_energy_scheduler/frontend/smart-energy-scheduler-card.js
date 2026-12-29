@@ -289,7 +289,16 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
   }
 
   set hass(hass) {
+    const energyId = this.config.energy_entity;
+    const previous = this._hass?.states?.[energyId];
     super.hass = hass;
+    const readingState = hass.states?.[energyId];
+    if (energyId && this._history && readingState && previous?.state !== readingState.state) {
+      const events = this._history[energyId] ??= [];
+      events.push({ state: readingState.state, last_updated: readingState.last_updated });
+      this._render(true);
+      return;
+    }
     const value = this.shadowRoot?.querySelector(".meter-value .reading");
     const permission = this.shadowRoot?.querySelector(".relay-permission");
     if (value && permission) {
@@ -384,8 +393,61 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
     });
   }
 
+  _energyHistory(hours, now) {
+    const id = this.config.energy_entity;
+    const unit = this._hass.states[id]?.attributes?.unit_of_measurement;
+    if (unit !== "kWh" && unit !== "Wh") return [];
+    const hourMs = 3600000;
+    const buckets = new Map(hours.map(hour => {
+      const start = Date.parse(hour.start);
+      return [start, { start, wh: 0, covered: 0, samples: [] }];
+    }));
+    let previous;
+    for (const event of this._history?.[id] || []) {
+      const raw = event.s ?? event.state;
+      const wh = Number(raw) * (unit === "kWh" ? 1000 : 1);
+      const time = Number(event.lu ?? event.lc) * 1000 || Date.parse(event.last_updated || event.last_changed);
+      if (!String(raw ?? "").trim() || !Number.isFinite(wh) || !Number.isFinite(time) || time > now) continue;
+      // Shelly reports the completed minute just after the clock ticks over.
+      const boundary = Math.floor(time / hourMs) * hourMs;
+      const stamp = time - boundary < 5000 ? boundary : time;
+      if (previous && stamp < previous.stamp) continue;
+      if (previous && stamp > previous.stamp && wh >= previous.wh) {
+        const elapsed = stamp - previous.stamp;
+        const delta = wh - previous.wh;
+        // A cumulative reading spans outages. Avoid guessing how a long gap splits across hours.
+        const sameHour = Math.floor(previous.stamp / hourMs) === Math.floor((stamp - 1) / hourMs);
+        if (elapsed <= 300000 || sameHour || !delta) {
+          for (const bucket of buckets.values()) {
+            const from = Math.max(previous.stamp, bucket.start);
+            const to = Math.min(stamp, bucket.start + hourMs);
+            if (to <= from) continue;
+            bucket.first ??= from;
+            bucket.last = to;
+            bucket.wh += delta * (to - from) / elapsed;
+            bucket.covered += to - from;
+          }
+        }
+      }
+      previous = { stamp, wh };
+    }
+    return [...buckets.values()].map(bucket => {
+      const current = bucket.start + hourMs > now;
+      const end = Math.min(now - bucket.start, hourMs);
+      if (bucket.covered) {
+        bucket.samples.push({
+          start: (bucket.first - bucket.start) / hourMs,
+          end: (bucket.last - bucket.start) / hourMs,
+          value: bucket.wh,
+        });
+      }
+      return { ...bucket, current, partial: bucket.covered + (current ? Math.min(90000, now - bucket.last) : 0) < end };
+    });
+  }
+
   _powerChart(hours, device, now, left, step, top, height) {
-    const series = this._powerHistory(hours, device, now);
+    const energyMode = Boolean(this.config.energy_entity);
+    const series = energyMode ? this._energyHistory(hours, now) : this._powerHistory(hours, device, now);
     const values = series.flatMap(h => h.samples.map(s => s.value));
     if (!values.length) return null;
     const max = Math.max(0, ...values) || 1000, min = Math.min(0, ...values);
@@ -406,7 +468,9 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
         timeZone: this._hass.config?.time_zone, day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit",
       });
       const detail = `${label} · ${format.format(h.wh / 1000)} kWh${h.partial ? " (osalised andmed)" : h.current ? " (seni)" : ""}`;
-      details[i] = this._escape(detail);
+      const price = hours[i].import_eur_mwh;
+      const cost = Number.isFinite(price) ? ` · ≈ ${format.format(h.wh * price / 1e6)} €` : "";
+      details[i] = this._escape(detail + cost);
     });
     const ticks = [0, .5, 1].map(ratio => {
       const kw = (max - ratio * (max - min)) / 1000;
@@ -414,7 +478,7 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
     }).join("");
     return {
       details,
-      axis: `<div class="power-axis"><span style="top:10px">kW</span>${ticks}</div>`,
+      axis: `<div class="power-axis"><span style="top:10px">${energyMode ? "kWh" : "kW"}</span>${ticks}</div>`,
       svg: `<g class="power-trace" fill="none" stroke-linejoin="round" pointer-events="none">
         <path d="${line}" stroke="var(--ha-card-background,var(--card-background-color,#fff))" stroke-width="4" opacity=".8"/>
         <path d="${line}" stroke="currentColor" stroke-width="2"/>
@@ -446,7 +510,7 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
         type: "history/history_during_period",
         start_time: new Date(firstHour).toISOString(),
         end_time: new Date().toISOString(),
-        entity_ids: [...new Set([targetEntity, this._meterId(selected[1])].filter(Boolean))],
+        entity_ids: [...new Set([targetEntity, this.config.energy_entity || this._meterId(selected[1])].filter(Boolean))],
         significant_changes_only: false,
         minimal_response: true,
         no_attributes: true,
@@ -498,7 +562,7 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
     return !device.feedback_entity && device.inverted ? state === "off" : state === "on";
   }
 
-  _render() {
+  _render(preserveScroll = false) {
     if (!this.data) return;
     const previousScrollLeft = this.shadowRoot.querySelector(".scroll")?.scrollLeft ?? null;
     const selected = this._selectedDevice();
@@ -668,8 +732,8 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
         <span title="Tänases kehtivas plaanis aktiivse ajavahemiku kõrgeim efektiivhind">Täna max <b class="limit">${displayPrice(planLimit)}</b> ${priceUnit}</span>
       </div>
       ${this.data.error ? `<div class="error">${this._escape(this.data.error)}</div>` : ""}
-      <div class="chart-wrap"><div class="y-axis" aria-label="Hind €/MWh${power ? ", võimsus kW" : ""}">${yAxisLabels}</div><div class="scroll"><svg style="width:${width}px" viewBox="0 0 ${width} ${chartHeight}" role="img" aria-label="Elektrihinna ja seadme tööplaani graafik">${grid}<line x1="${left}" y1="${baseline}" x2="${width - right}" y2="${baseline}" stroke="var(--primary-text-color)"/>${bars}<polyline points="${points}" fill="none" stroke="#2196f3" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>${limitLines}${power?.svg || ""}${labels}<g class="power-targets">${powerTargets.join("")}</g></svg></div>${power?.axis || ""}</div>
-      <div class="legend"><span class="key"><i class="swatch" style="background:#157347"></i>Töötas</span><span class="key" title="möödunud OFF"><i class="swatch" style="background:#9e9e9e"></i>Seisis</span><span class="key"><i class="swatch" style="background:#25a244"></i>Plaan sees</span><span class="key"><i class="swatch" style="background:#f59e0b"></i>Plaan väljas</span><span class="key" title="Efektiivhind koos päikeseenergia mõjuga"><i class="line"></i>Efektiivhind</span>${power ? `<span class="key power-key"><i class="line"></i>Võimsus (kW)</span><span class="power-detail"></span>` : ""}</div>
+      <div class="chart-wrap"><div class="y-axis" aria-label="Hind €/MWh${power ? (this.config.energy_entity ? ", tarbimine kWh" : ", võimsus kW") : ""}">${yAxisLabels}</div><div class="scroll"><svg style="width:${width}px" viewBox="0 0 ${width} ${chartHeight}" role="img" aria-label="Elektrihinna ja seadme tööplaani graafik">${grid}<line x1="${left}" y1="${baseline}" x2="${width - right}" y2="${baseline}" stroke="var(--primary-text-color)"/>${bars}<polyline points="${points}" fill="none" stroke="#2196f3" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>${limitLines}${power?.svg || ""}${labels}<g class="power-targets">${powerTargets.join("")}</g></svg></div>${power?.axis || ""}</div>
+      <div class="legend"><span class="key"><i class="swatch" style="background:#157347"></i>Töötas</span><span class="key" title="möödunud OFF"><i class="swatch" style="background:#9e9e9e"></i>Seisis</span><span class="key"><i class="swatch" style="background:#25a244"></i>Plaan sees</span><span class="key"><i class="swatch" style="background:#f59e0b"></i>Plaan väljas</span><span class="key" title="Efektiivhind koos päikeseenergia mõjuga"><i class="line"></i>Efektiivhind</span>${power ? `<span class="key power-key"><i class="line"></i>${this.config.energy_entity ? "Tarbimine" : "Võimsus (kW)"}</span><span class="power-detail"></span>` : ""}</div>
     </ha-card>`;
     const meter = this.shadowRoot.querySelector(".meter-value");
     if (meter) {
@@ -705,7 +769,9 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
         const start = new Date(hour.start).getTime();
         return start <= now && now < start + 3600000;
       });
-      if (scroll && !this._restoreManualScroll(scroll, previousScrollLeft) && currentIndex >= 0) {
+      if (scroll && preserveScroll && previousScrollLeft !== null) {
+        scroll.scrollLeft = previousScrollLeft;
+      } else if (scroll && !this._restoreManualScroll(scroll, previousScrollLeft) && currentIndex >= 0) {
         const currentX = left + currentIndex * step + step / 2;
         scroll.scrollLeft = Math.max(0, currentX - scroll.clientWidth / 2);
       }

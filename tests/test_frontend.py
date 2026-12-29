@@ -210,6 +210,21 @@ def test_power_history_keeps_measured_parts_of_interrupted_quarter() -> None:
             ]);
             assert.equal(hour.wh, 300);
             assert.equal(hour.partial, true);
+
+            card.config.energy_entity = "energy";
+            card._hass.states.energy = {attributes: {unit_of_measurement: "kWh"}};
+            card._history.energy = [[0, "50"], [20, "unavailable"], [60, "51.5"],
+                [65, "0"], [75, "0.25"]].map(([min, s]) => ({lu: t / 1000 + min * 60, s}));
+            const hours = [0, 1, 2].map(i => ({
+                start: new Date(t + i * 3600000).toISOString(), import_eur_mwh: 200
+            }));
+            const now = t + 75 * 60000;
+            const totals = card._energyHistory(hours, now);
+            assert.deepEqual(totals.map(h => h.wh), [1500, 250, 0]);
+            assert.equal(totals[1].partial, true);
+            const chart = card._powerChart(hours, {}, now, 0, 10, 0, 100);
+            assert.match(chart.details[0], /1,5 kWh · ≈ 0,3 €/);
+            assert.equal(chart.details[2], undefined);
             """, str(card),
         ],
         check=True,

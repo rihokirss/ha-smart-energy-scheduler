@@ -342,6 +342,11 @@ reading for sensor history. To display a separate meter, add e.g.
 `display_power_entity: sensor.boiler_power` (W or kW) to the card configuration.
 This only affects the display. The trace requires Home Assistant recorder history.
 
+Set `energy_entity: sensor.boiler_energy` to plot hourly consumption from a cumulative
+energy meter (Wh or kWh). The header still shows live power. Tap an hour for kWh
+and estimated cost at the hourly average import price. The current hour shows
+energy recorded so far.
+
 ### Editable heating curve
 
 ```yaml
