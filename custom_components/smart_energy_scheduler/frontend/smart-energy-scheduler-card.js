@@ -397,10 +397,10 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
     const id = this.config.energy_entity;
     const unit = this._hass.states[id]?.attributes?.unit_of_measurement;
     if (unit !== "kWh" && unit !== "Wh") return [];
-    const hourMs = 3600000;
+    const hourMs = 3600000, quarterMs = 900000;
     const buckets = new Map(hours.map(hour => {
       const start = Date.parse(hour.start);
-      return [start, { start, wh: 0, covered: 0, samples: [] }];
+      return [start, { start, wh: 0, covered: 0, samples: [], quarters: new Map() }];
     }));
     let previous;
     for (const event of this._history?.[id] || []) {
@@ -409,7 +409,7 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
       const time = Number(event.lu ?? event.lc) * 1000 || Date.parse(event.last_updated || event.last_changed);
       if (!String(raw ?? "").trim() || !Number.isFinite(wh) || !Number.isFinite(time) || time > now) continue;
       // Shelly reports the completed minute just after the clock ticks over.
-      const boundary = Math.floor(time / hourMs) * hourMs;
+      const boundary = Math.floor(time / quarterMs) * quarterMs;
       const stamp = time - boundary < 5000 ? boundary : time;
       if (previous && stamp < previous.stamp) continue;
       if (previous && stamp > previous.stamp && wh >= previous.wh) {
@@ -418,14 +418,30 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
         // A cumulative reading spans outages. Avoid guessing how a long gap splits across hours.
         const sameHour = Math.floor(previous.stamp / hourMs) === Math.floor((stamp - 1) / hourMs);
         if (elapsed <= 300000 || sameHour || !delta) {
-          for (const bucket of buckets.values()) {
-            const from = Math.max(previous.stamp, bucket.start);
-            const to = Math.min(stamp, bucket.start + hourMs);
-            if (to <= from) continue;
-            bucket.first ??= from;
-            bucket.last = to;
-            bucket.wh += delta * (to - from) / elapsed;
-            bucket.covered += to - from;
+          for (let from = previous.stamp; from < stamp;) {
+            const start = Math.floor(from / hourMs) * hourMs;
+            const bucket = buckets.get(start);
+            const to = Math.min(stamp, start + hourMs);
+            if (bucket) {
+              bucket.last = to;
+              bucket.wh += delta * (to - from) / elapsed;
+              bucket.covered += to - from;
+              // Keep a known hourly total even when the meter cannot resolve its quarters.
+              const sameQuarter = Math.floor(from / quarterMs) === Math.floor((to - 1) / quarterMs);
+              if (elapsed <= 300000 || sameQuarter || !delta) {
+                for (let cursor = from; cursor < to;) {
+                  const q = Math.floor(cursor / quarterMs) * quarterMs;
+                  const end = Math.min(to, q + quarterMs);
+                  const part = bucket.quarters.get(q) || { first: cursor, wh: 0, covered: 0 };
+                  part.wh += delta * (end - cursor) / elapsed;
+                  part.covered += end - cursor;
+                  part.last = end;
+                  bucket.quarters.set(q, part);
+                  cursor = end;
+                }
+              }
+            }
+            from = to;
           }
         }
       }
@@ -434,29 +450,41 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
     return [...buckets.values()].map(bucket => {
       const current = bucket.start + hourMs > now;
       const end = Math.min(now - bucket.start, hourMs);
-      if (bucket.covered) {
+      for (const [q, part] of bucket.quarters) {
         bucket.samples.push({
-          start: (bucket.first - bucket.start) / hourMs,
-          end: (bucket.last - bucket.start) / hourMs,
-          value: bucket.wh,
+          start: (part.first - bucket.start) / hourMs,
+          end: (part.last - bucket.start) / hourMs,
+          value: part.wh * hourMs / part.covered,
+          minute: (q - bucket.start) / 60000,
+          wh: part.wh,
+          partial: part.covered < quarterMs,
         });
       }
       return { ...bucket, current, partial: bucket.covered + (current ? Math.min(90000, now - bucket.last) : 0) < end };
     });
   }
 
-  _powerChart(hours, device, now, left, step, top, height) {
+  _powerChart(hours, device, now, left, step, top, height, count = hours.length) {
     const energyMode = Boolean(this.config.energy_entity);
     const series = energyMode ? this._energyHistory(hours, now) : this._powerHistory(hours, device, now);
-    const values = series.flatMap(h => h.samples.map(s => s.value));
-    if (!values.length) return null;
+    const values = series.slice(0, count).flatMap(h => h.samples.map(s => s.value));
+    if (!series.some(h => h.covered)) return null;
     const max = Math.max(0, ...values) || 1000, min = Math.min(0, ...values);
     const y = w => top + height * (max - w) / (max - min);
     const format = new Intl.NumberFormat("et-EE", { maximumFractionDigits: 3 });
     const details = [];
+    const day = new Intl.DateTimeFormat("sv-SE", { timeZone: this._hass.config?.time_zone });
+    const today = day.format(now);
+    const clock = new Intl.DateTimeFormat("et-EE", {
+      timeZone: this._hass.config?.time_zone, hour: "2-digit", minute: "2-digit",
+    });
+    let dayWh = 0, dayCost = 0, dayCovered = 0, missingPrice = false;
+    const costLabel = (wh, price) => Number.isFinite(price)
+      ? ` · ≈ ${format.format(wh * price / 1e6)} €` : "";
     let line = "", lastX = -1, lastY;
     series.forEach((h, i) => {
-      h.samples.forEach(({start, end, value}) => {
+      const visible = i < count ? h.samples : [];
+      visible.forEach(({start, end, value}) => {
         const from = left + (i + start) * step;
         lastY = y(value);
         line += Math.abs(from - lastX) < 1e-8 ? `V${lastY}` : `M${from} ${lastY}`;
@@ -467,19 +495,31 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
       const label = new Date(hours[i].start).toLocaleString("et-EE", {
         timeZone: this._hass.config?.time_zone, day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit",
       });
-      const detail = `${label} · ${format.format(h.wh / 1000)} kWh${h.partial ? " (osalised andmed)" : h.current ? " (seni)" : ""}`;
+      const detail = `${label} · Tund kokku ${format.format(h.wh / 1000)} kWh${h.partial ? " (osalised andmed)" : h.current ? " (seni)" : ""}`;
       const price = hours[i].import_eur_mwh;
-      const cost = Number.isFinite(price) ? ` · ≈ ${format.format(h.wh * price / 1e6)} €` : "";
-      details[i] = this._escape(detail + cost);
+      if (day.format(Date.parse(hours[i].start)) === today) {
+        dayWh += h.wh;
+        dayCovered += h.covered;
+        if (Number.isFinite(price)) dayCost += h.wh * price / 1e6;
+        else missingPrice = true;
+      }
+      const quarters = energyMode ? h.samples.map(s =>
+        `${clock.format(h.start + s.minute * 60000)} · ${format.format(s.wh / 1000)} kWh${costLabel(s.wh, price)}${s.partial ? " (osaline)" : ""}`
+      ) : [];
+      details[i] = this._escape([detail + costLabel(h.wh, price), ...quarters].join("\n"));
     });
+    const first = hours.find(h => day.format(Date.parse(h.start)) === today);
+    const incomplete = first && (!first.start.includes("T00:00") || now - Date.parse(first.start) > dayCovered + 90000);
+    const euros = new Intl.NumberFormat("et-EE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const summary = dayCovered ? `Täna ${euros.format(dayWh / 1000)} kWh${missingPrice ? "" : ` · ≈ ${euros.format(dayCost)} €`}${incomplete ? " (osalised andmed)" : ""}` : "";
     const ticks = [0, .5, 1].map(ratio => {
       const kw = (max - ratio * (max - min)) / 1000;
       return `<span style="top:${top + ratio * height}px">${format.format(Number(kw.toPrecision(2)))}</span>`;
     }).join("");
     return {
-      details,
-      axis: `<div class="power-axis"><span style="top:10px">${energyMode ? "kWh" : "kW"}</span>${ticks}</div>`,
-      svg: `<g class="power-trace" fill="none" stroke-linejoin="round" pointer-events="none">
+      details, summary,
+      axis: `<div class="power-axis"><span style="top:10px">kW</span>${ticks}</div>`,
+      svg: !line ? "" : `<g class="power-trace" fill="none" stroke-linejoin="round" pointer-events="none">
         <path d="${line}" stroke="var(--ha-card-background,var(--card-background-color,#fff))" stroke-width="4" opacity=".8"/>
         <path d="${line}" stroke="currentColor" stroke-width="2"/>
         <circle cx="${lastX}" cy="${lastY}" r="3" fill="currentColor" stroke="var(--ha-card-background,#fff)"/>
@@ -612,7 +652,7 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
     const plotWidth = width - left - right;
     const plotHeight = chartHeight - top - bottom;
     const step = plotWidth / Math.max(1, hours.length);
-    const power = this._powerChart(hours, device, now, left, step, top, plotHeight);
+    const power = this._powerChart(this.data.hours || [], device, now, left, step, top, plotHeight, hours.length);
     const y = (value) => top + (maximum - value) / (maximum - minimum || 1) * plotHeight;
     const baseline = y(0);
     const limitLines = [...rangesByDay].map(([day, range]) => {
@@ -724,16 +764,17 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
       .power-hour{fill:transparent;cursor:pointer}
       .power-hour:hover,.power-hour.selected{fill:currentColor;fill-opacity:.13}
       .power-key .line{border-color:currentColor}
-      .power-detail{font-variant-numeric:tabular-nums;color:var(--primary-text-color)}
+      .power-detail:empty{display:none}.power-detail{flex-basis:100%;display:flex;flex-wrap:wrap;gap:4px 14px}.power-detail span:first-child{flex-basis:100%;font-weight:600}.power-detail{font-variant-numeric:tabular-nums;color:var(--primary-text-color)}
     </style><ha-card>
       <div class="head"><div><h1 class="card-title">${this._escape(this.config.title)}</h1><div class="sub" title="${this._escape(device.state.reason)}">${status}</div></div><div class="badges">${this._winterBadge()}<span class="badge ${this.data.shadow_mode ? "" : "live"}">${this.data.shadow_mode ? "VARIREŽIIM" : "AKTIIVNE"}</span></div></div>
-      <div class="prices sub" aria-label="Hinnad eurodes megavatt-tunni kohta">
+      <div class="prices sub" aria-label="Hinnad ja tänane tarbimine">
         <span title="Praeguse hinnaintervalli börsihind võrgutasude ja maksudeta">Börs <b class="market-value">${displayPrice(marketPrice)}</b> ${priceUnit}</span>
         <span title="Tänases kehtivas plaanis aktiivse ajavahemiku kõrgeim efektiivhind">Täna max <b class="limit">${displayPrice(planLimit)}</b> ${priceUnit}</span>
+        ${power?.summary ? `<span title="Tänane tarbimine ja hinnanguline kulu tundide keskmiste ostuhindade järgi"><b>${power.summary}</b></span>` : ""}
       </div>
       ${this.data.error ? `<div class="error">${this._escape(this.data.error)}</div>` : ""}
-      <div class="chart-wrap"><div class="y-axis" aria-label="Hind €/MWh${power ? (this.config.energy_entity ? ", tarbimine kWh" : ", võimsus kW") : ""}">${yAxisLabels}</div><div class="scroll"><svg style="width:${width}px" viewBox="0 0 ${width} ${chartHeight}" role="img" aria-label="Elektrihinna ja seadme tööplaani graafik">${grid}<line x1="${left}" y1="${baseline}" x2="${width - right}" y2="${baseline}" stroke="var(--primary-text-color)"/>${bars}<polyline points="${points}" fill="none" stroke="#2196f3" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>${limitLines}${power?.svg || ""}${labels}<g class="power-targets">${powerTargets.join("")}</g></svg></div>${power?.axis || ""}</div>
-      <div class="legend"><span class="key"><i class="swatch" style="background:#157347"></i>Töötas</span><span class="key" title="möödunud OFF"><i class="swatch" style="background:#9e9e9e"></i>Seisis</span><span class="key"><i class="swatch" style="background:#25a244"></i>Plaan sees</span><span class="key"><i class="swatch" style="background:#f59e0b"></i>Plaan väljas</span><span class="key" title="Efektiivhind koos päikeseenergia mõjuga"><i class="line"></i>Efektiivhind</span>${power ? `<span class="key power-key"><i class="line"></i>${this.config.energy_entity ? "Tarbimine" : "Võimsus (kW)"}</span><span class="power-detail"></span>` : ""}</div>
+      <div class="chart-wrap"><div class="y-axis" aria-label="Hind €/MWh${power ? ", võimsus kW" : ""}">${yAxisLabels}</div><div class="scroll"><svg style="width:${width}px" viewBox="0 0 ${width} ${chartHeight}" role="img" aria-label="Elektrihinna ja seadme tööplaani graafik">${grid}<line x1="${left}" y1="${baseline}" x2="${width - right}" y2="${baseline}" stroke="var(--primary-text-color)"/>${bars}<polyline points="${points}" fill="none" stroke="#2196f3" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>${limitLines}${power?.svg || ""}${labels}<g class="power-targets">${powerTargets.join("")}</g></svg></div>${power?.axis || ""}</div>
+      <div class="legend"><span class="key"><i class="swatch" style="background:#157347"></i>Töötas</span><span class="key" title="möödunud OFF"><i class="swatch" style="background:#9e9e9e"></i>Seisis</span><span class="key"><i class="swatch" style="background:#25a244"></i>Plaan sees</span><span class="key"><i class="swatch" style="background:#f59e0b"></i>Plaan väljas</span><span class="key" title="Efektiivhind koos päikeseenergia mõjuga"><i class="line"></i>Efektiivhind</span>${power ? `<span class="key power-key" title="15 minuti keskmine võimsus (kW)"><i class="line"></i>${this.config.energy_entity ? "Tarbimine" : "Võimsus (kW)"}</span><span class="power-detail"></span>` : ""}</div>
     </ha-card>`;
     const meter = this.shadowRoot.querySelector(".meter-value");
     if (meter) {
@@ -754,7 +795,11 @@ class SmartEnergyPricePlanCard extends SmartEnergySchedulerCard {
         trace.querySelector(".selected")?.classList.remove("selected");
         const target = event.target.closest(".power-hour");
         target?.classList.add("selected");
-        detail.textContent = target?.dataset.detail || "";
+        detail.replaceChildren(...(target?.dataset.detail?.split("\n") || []).map(text => {
+          const item = document.createElement("span");
+          item.textContent = text;
+          return item;
+        }));
       };
       trace.addEventListener("click", show);
       trace.addEventListener("pointerover", show);

@@ -345,10 +345,11 @@ Hetkevõimsusele vajutades avaneb anduri ajalugu. Eraldi näidu jaoks lisa kaard
 seadetesse näiteks `display_power_entity: sensor.boiler_power` (W või kW).
 See valik mõjutab ainult kuva. Graafik vajab Home Assistanti salvestatud ajalugu.
 
-Kui lisad kaardile `energy_entity: sensor.boiler_energy`, näitab lilla joon tunni
-tarbimist kumulatiivse energiaanduri näitude vahena (Wh või kWh). Päises jääb
-näha hetkevõimsus. Puuduta tundi, et näha kWh ja hinnangulist maksumust tunni
-keskmise ostuhinna järgi. Pooleliolev tund sisaldab seni mõõdetud energiat.
+Kui lisad kaardile `energy_entity: sensor.boiler_energy`, arvutab kaart kumulatiivse
+energiaanduri (Wh või kWh) näitude vahest 15 minuti keskmise võimsuse (lilla joon, kW).
+Päises on hetkevõimsus, tänane tarbimine ja hinnanguline kulu. Puuduta tundi, et näha
+selle tunni kogutarbimist ja maksumust ning 15 minuti jaotust. Kulude hinnang põhineb
+iga tunni keskmisel ostuhinnal. Poolelioleva tunni puhul arvestatakse seni mõõdetut.
 
 ### Muudetav küttekõver
 

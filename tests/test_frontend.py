@@ -225,6 +225,20 @@ def test_power_history_keeps_measured_parts_of_interrupted_quarter() -> None:
             const chart = card._powerChart(hours, {}, now, 0, 10, 0, 100);
             assert.match(chart.details[0], /1,5 kWh · ≈ 0,3 €/);
             assert.equal(chart.details[2], undefined);
+            assert.equal(totals[0].samples.length, 0); // No invented split across an outage.
+            assert.equal(totals[1].samples[0].value, 1500);
+            card._hass.config = {time_zone: "UTC"};
+            card._hass.states.energy.attributes.unit_of_measurement = "Wh";
+            card._history.energy = [0, 500, 750, 750, 1000, 1250]
+                .map((s, i) => ({lu: t / 1000 + i * 900, s}));
+            const measured = card._energyHistory(hours, now);
+            assert.deepEqual(measured[0].samples.map(p => p.value), [2000, 1000, 0, 1000]);
+            const result = card._powerChart(hours, {}, now, 0, 10, 0, 100);
+            assert.match(result.axis, />kW</);
+            assert.match(result.summary, /1,25 kWh · ≈ 0,25 €/);
+            assert.match(result.details[0], /1 kWh · ≈ 0,2 €/);
+            assert.match(result.details[0], /10:15 · 0,25 kWh · ≈ 0,05 €/);
+            assert.match(result.details[1], /0,25 kWh .*seni/);
             """, str(card),
         ],
         check=True,
